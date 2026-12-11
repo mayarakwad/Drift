@@ -1,0 +1,16 @@
+# Build output (large, rebuilt from source)
+target/
+
+# Local working folders, not part of the code
+backups/
+shots/
+dist/
+
+# Logs and OS junk
+*.log
+Thumbs.db
+.DS_Store
+
+# Private research notes, kept locally only
+MECHANICS.md
+mechanics.json
