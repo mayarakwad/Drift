@@ -13,6 +13,15 @@ use std::time::{Duration, Instant};
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_SHOT_WIDTH: u32 = 1280;
 const POINTER_SETTLE: Duration = Duration::from_millis(250);
+// Typing: the pause after each key. It was 4 ms. 1 ms is a guess (not yet tried in real apps): raise it here if an app drops or repeats letters.
+const TYPE_PAUSE: Duration = Duration::from_millis(1);
+// Dragging: hold a moment after the press, glide in steps, wait a moment on the drop target before releasing.
+const DRAG_HOLD: Duration = Duration::from_millis(60);
+const DRAG_DWELL: Duration = Duration::from_millis(100);
+const DRAG_STEP: Duration = Duration::from_millis(10);
+const DRAG_BASE_SECS: f64 = 0.2;
+const DRAG_PX_PER_SEC: f64 = 1500.0;
+const DRAG_MAX_SECS: f64 = 1.2;
 const MAX_WAIT_SECS: f64 = 5.0;
 const MAX_NOTCHES: f64 = 50.0;
 const STOPPED: &str = "The person stopped computer use (Esc).";
@@ -454,9 +463,12 @@ fn move_pointer(state: &Shared, args: &Value) -> Result<Vec<Value>, String> {
 fn drag(state: &Shared, args: &Value) -> Result<Vec<Value>, String> {
     let (x, y) = point(args)?;
     let (x2, y2) = (number(args, "x2")?, number(args, "y2")?);
-    aim(state, CuAction::Drag, "Dragging", x, y)?;
+    let real = screen_size()?;
+    let end = to_real(x2, y2, shot_size(real.0, real.1), real);
+    // Getting to the start is a plain move. The action becomes Drag once the button is down (see drag_motion).
+    let start = aim(state, CuAction::Move, "Dragging", x, y)?;
     send(&[Input::mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
-    let moved = aim(state, CuAction::Drag, "Dragging", x2, y2);
+    let moved = drag_motion(state, start, end);
     // Always release the button, even when the drag was stopped halfway.
     let released = send(&[Input::mouse(MOUSEEVENTF_LEFTUP, 0)]);
     moved?;
@@ -464,15 +476,43 @@ fn drag(state: &Shared, args: &Value) -> Result<Vec<Value>, String> {
     Ok(vec![text_block(format!("Dragged from {} to {}.", spot(x, y), spot(x2, y2)))])
 }
 
+/// What happens while the button is down: a short hold, a glide to the end, a short wait on the drop target.
+fn drag_motion(state: &Shared, start: (i32, i32), end: (i32, i32)) -> Result<(), String> {
+    update(state, CuAction::Drag, "Dragging", None)?;
+    nap(state, DRAG_HOLD)?;
+    glide(state, start, end)?;
+    nap(state, DRAG_DWELL)
+}
+
+/// Moves the real pointer from `from` to `to` in small eased steps, so the app under it sees a drag and not a
+/// jump. The overlay's cursor is set to every step, so it stays on the real pointer. Esc stops it at a step.
+fn glide(state: &Shared, from: (i32, i32), to: (i32, i32)) -> Result<(), String> {
+    let distance = ((to.0 - from.0) as f64).hypot((to.1 - from.1) as f64);
+    let steps = (drag_duration(distance).as_secs_f64() / DRAG_STEP.as_secs_f64()).round() as usize;
+    let begun = Instant::now();
+    for (i, (x, y)) in drag_path(from, to, steps).into_iter().enumerate() {
+        // Aim at a step's due time, not "a step after the last one", so slow calls don't stretch the drag.
+        std::thread::sleep((begun + DRAG_STEP * (i as u32 + 1)).saturating_duration_since(Instant::now()));
+        track(state, (x, y))?;
+        if unsafe { set_cursor_pos(x, y) } == 0 {
+            return Err("Windows did not move the pointer.".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn type_text(state: &Shared, args: &Value) -> Result<Vec<Value>, String> {
     let typed = str_arg(args, "text")?;
     update(state, CuAction::Type, "Typing", None)?;
     // One character (its key down and key up) per call, with a short pause: sent all at once, apps such as
-    // Notepad repeat the last character.
+    // Notepad repeat the last character. Esc is checked before every key, so it stops a long text at once.
     let events = text_events(typed);
     for keystroke in events.chunks(2) {
+        if lock(state).stopped {
+            return Err(STOPPED.to_string());
+        }
         send(keystroke)?;
-        std::thread::sleep(Duration::from_millis(4));
+        std::thread::sleep(TYPE_PAUSE);
     }
     Ok(vec![text_block(format!("Typed {} characters.", typed.chars().count()))])
 }
@@ -564,6 +604,33 @@ pub fn to_real(x: f64, y: f64, shot: (u32, u32), real: (u32, u32)) -> (i32, i32)
     (rx as i32, ry as i32)
 }
 
+/// How long a drag over `distance` real pixels takes: 0.2 s plus 1 s per 1500 px, at most 1.2 s.
+pub fn drag_duration(distance: f64) -> Duration {
+    Duration::from_secs_f64((DRAG_BASE_SECS + distance / DRAG_PX_PER_SEC).min(DRAG_MAX_SECS))
+}
+
+/// 0 → 1, slow at both ends and fastest in the middle (a hand picking something up and putting it down).
+fn smoothstep(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The pointer positions of a straight drag from `from` to `to`, `steps` of them, eased. `from` itself is left
+/// out (the pointer is already there) and the last one is exactly `to`. Empty when there is nowhere to go.
+pub fn drag_path(from: (i32, i32), to: (i32, i32), steps: usize) -> Vec<(i32, i32)> {
+    if from == to {
+        return Vec::new();
+    }
+    let steps = steps.max(2);
+    (1..=steps)
+        .map(|i| {
+            let k = smoothstep(i as f64 / steps as f64);
+            let at = |a: i32, b: i32| (a as f64 + (b - a) as f64 * k).round() as i32;
+            (at(from.0, to.0), at(from.1, to.1))
+        })
+        .collect()
+}
+
 fn screen_size() -> Result<(u32, u32), String> {
     let w = unsafe { get_system_metrics(SM_CXSCREEN) };
     let h = unsafe { get_system_metrics(SM_CYSCREEN) };
@@ -587,6 +654,26 @@ fn update(state: &Shared, action: CuAction, label: &str, cursor: Option<(i32, i3
     s.last_at = crate::model::now_secs();
     if let Some((x, y)) = cursor {
         s.cursor = Some((x as f32, y as f32));
+    }
+    Ok(())
+}
+
+/// Puts the overlay's cursor on `pos` (real pixels) without counting a new action, so the lights don't pulse
+/// at every step of a drag. Refused once the person has pressed Esc.
+fn track(state: &Shared, pos: (i32, i32)) -> Result<(), String> {
+    let mut s = lock(state);
+    if s.stopped {
+        return Err(STOPPED.to_string());
+    }
+    s.cursor = Some((pos.0 as f32, pos.1 as f32));
+    Ok(())
+}
+
+/// Sleeps `d`, then fails if the person pressed Esc meanwhile.
+fn nap(state: &Shared, d: Duration) -> Result<(), String> {
+    std::thread::sleep(d);
+    if lock(state).stopped {
+        return Err(STOPPED.to_string());
     }
     Ok(())
 }
@@ -852,6 +939,74 @@ mod tests {
         assert_eq!(to_real(1279.0, 719.0, (1280, 720), (1920, 1080)), (1919, 1079));
         // Points outside the picture are clamped to the screen.
         assert_eq!(to_real(-5.0, 5000.0, (1280, 720), (1920, 1080)), (0, 1079));
+    }
+
+    #[test]
+    fn drag_path_ends_exactly_on_the_target_and_never_overshoots() {
+        let path = drag_path((100, 400), (900, 100), 40);
+        assert_eq!(path.len(), 40);
+        assert_eq!(*path.last().unwrap(), (900, 100));
+        // x only goes up, y only goes down, and both stay between the two points.
+        assert!(path.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 >= w[1].1));
+        assert!(path.iter().all(|&(x, y)| (100..=900).contains(&x) && (100..=400).contains(&y)));
+        // Backwards works the same way.
+        let back = drag_path((900, 100), (100, 400), 40);
+        assert_eq!(*back.last().unwrap(), (100, 400));
+        assert!(back.iter().all(|&(x, y)| (100..=900).contains(&x) && (100..=400).contains(&y)));
+    }
+
+    #[test]
+    fn drag_path_eases_in_and_out() {
+        let path = drag_path((0, 0), (1000, 0), 100);
+        let gap = |i: usize| path[i].0 - if i == 0 { 0 } else { path[i - 1].0 };
+        // The first and last steps are small, the middle ones are big.
+        assert!(gap(0) < 3 && gap(99) < 3, "slow at both ends: {} and {}", gap(0), gap(99));
+        assert!(gap(50) > 10, "fast in the middle: {}", gap(50));
+        // The first step stays inside a typical drag threshold (4 px), so the app sees the pointer leave smoothly.
+        assert!(path[0].0 < 4);
+    }
+
+    #[test]
+    fn drag_path_handles_no_distance_and_tiny_distances() {
+        assert!(drag_path((50, 50), (50, 50), 40).is_empty());
+        // Always at least two points, and the last is the target, even for a 1 px drag.
+        let tiny = drag_path((50, 50), (51, 50), 40);
+        assert_eq!(*tiny.last().unwrap(), (51, 50));
+        assert_eq!(drag_path((0, 0), (10, 0), 0).len(), 2);
+    }
+
+    #[test]
+    fn drag_takes_longer_the_further_it_goes_but_never_more_than_1_2_seconds() {
+        assert!(drag_duration(0.0) >= Duration::from_millis(200));
+        assert!(drag_duration(300.0) < drag_duration(900.0));
+        assert_eq!(drag_duration(1500.0), Duration::from_secs_f64(1.2));
+        assert_eq!(drag_duration(100_000.0), Duration::from_secs_f64(1.2));
+    }
+
+    #[test]
+    fn stopped_session_refuses_drag_and_typing_without_touching_input() {
+        let state = fresh();
+        state.lock().unwrap().stopped = true;
+        for (tool, args) in [("drag", json!({"x": 1, "y": 1, "x2": 9, "y2": 9})), ("type", json!({"text": "hello"}))] {
+            let msg = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": tool, "arguments": args}});
+            let reply = handle_message(&msg, &state).unwrap();
+            assert_eq!(reply["result"]["isError"], true, "{tool}");
+            assert_eq!(reply["result"]["content"][0]["text"], STOPPED, "{tool}");
+        }
+    }
+
+    #[test]
+    fn tracking_moves_the_overlay_cursor_without_a_new_action() {
+        let state = fresh();
+        lock(&state).last_at = 5.0;
+        track(&state, (120, 80)).unwrap();
+        let s = lock(&state);
+        assert_eq!(s.cursor, Some((120.0, 80.0)));
+        assert_eq!(s.last_at, 5.0, "no pulse at every step");
+        drop(s);
+        lock(&state).stopped = true;
+        assert_eq!(track(&state, (1, 1)).unwrap_err(), STOPPED);
+        assert_eq!(lock(&state).cursor, Some((120.0, 80.0)), "a stopped session doesn't move the cursor");
     }
 
     #[test]
