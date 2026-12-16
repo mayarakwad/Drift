@@ -18,6 +18,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # The toolchain the repo means to pin (see rust-toolchain.toml: no Microsoft C++ linker on the
+  # author's computer, so the GNU toolchain). It is named here rather than read from that file because
+  # current rustup rejects the file as written ("target tuple in channel name": the `channel` key may
+  # not contain a host triple). RUSTUP_TOOLCHAIN overrides the file, so rustup never parses it.
+  RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
 
 jobs:
   test:
@@ -27,17 +32,16 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      # The repo pins `stable-x86_64-pc-windows-gnu` in rust-toolchain.toml (there is no Microsoft C++
-      # linker on the author's computer). Install exactly that, rather than relying on rustup to
-      # install it silently the first time cargo runs: rustup is moving away from implicit installs.
+      # Install the toolchain explicitly instead of relying on rustup to install it silently the first
+      # time cargo runs (rustup is moving away from implicit installs).
       #
-      # GUESS: the windows-latest image has no GNU setup of its own that matters here. The GNU
-      # toolchain's rust-mingw component is expected to supply the linker and the MinGW import
-      # libraries that build.rs links (kernel32, user32, ...), the same way it does on the author's
-      # computer. If linking fails on the runner, the fix is most likely an extra MinGW step here
-      # (for example `msys2/setup-msys2` with `mingw-w64-x86_64-toolchain`), not a change to the build.
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install --profile minimal
+      # GUESS: the windows-latest image needs nothing extra for the GNU toolchain. Its rust-mingw
+      # component is expected to supply the linker and the MinGW import libraries that build.rs links
+      # (kernel32, user32, ...), as it does on the author's computer. If linking fails on the runner,
+      # the likely fix is an extra MinGW step here (for example `msys2/setup-msys2` with
+      # `mingw-w64-x86_64-toolchain`), not a change to the build.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
 
       - name: Show the toolchain
         run: |
@@ -45,8 +49,8 @@ jobs:
           rustc -vV
           cargo --version
 
-      # GUESS: caching the dependency build is safe with this toolchain. It keys on Cargo.lock and
-      # rust-toolchain.toml. The first run is cold and slow (eframe, winit and glow compile from source).
+      # GUESS: caching the dependency build is safe with this toolchain. It keys on Cargo.lock and the
+      # compiler version. The first run is cold and slow (eframe, winit and glow compile from source).
       - uses: Swatinem/rust-cache@v2
 
       # --locked: fail if Cargo.lock needs changes instead of quietly updating it. The lockfile is
