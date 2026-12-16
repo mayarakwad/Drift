@@ -2,8 +2,9 @@
 // edge lights, the agent's own cursor and a "<name> is using your computer · Esc to stop" pill. See cu_state.rs.
 // Owner: Worker 3.
 //
-// What it reads from CuState: agent, active, cursor, label, last_at, clicks, stopped, done (action is only used
-// through last_at: every new action pulses the lights). It never writes to it.
+// What it reads from CuState: agent, active, cursor, label, last_at, clicks, stopped, done, and action: a new
+// action pulses the lights (through last_at), and during a Drag the cursor sticks to the real pointer instead of
+// gliding. It never writes to it.
 // The window is excluded from screen capture (SetWindowDisplayAffinity), so the server's own screenshots never
 // show the overlay, and it lets every click through (WS_EX_TRANSPARENT), so it never gets in the way.
 use crate::cu_state::{new_shared, CuAction, CuState, Shared};
@@ -158,6 +159,16 @@ mod win {
 /// Move `cur` toward `target`, frame-rate independent: after `1/rate` seconds about 63% of the way is covered.
 pub fn ease_toward(cur: f32, target: f32, dt: f32, rate: f32) -> f32 {
     cur + (target - cur) * (1.0 - (-rate * dt.max(0.0)).exp())
+}
+
+/// Where the drawn cursor is this frame. It glides toward the point the agent is aiming at, but during a drag it
+/// sits right on the real pointer (computer.rs updates the point at every step), so the two never drift apart.
+pub fn cursor_step(cur: Pos2, goal: Pos2, dt: f32, action: CuAction) -> Pos2 {
+    if action == CuAction::Drag {
+        goal
+    } else {
+        pos2(ease_toward(cur.x, goal.x, dt, 9.0), ease_toward(cur.y, goal.y, dt, 9.0))
+    }
 }
 
 /// 0 → 1, fast at first and settling softly (ripples).
@@ -481,12 +492,13 @@ impl Overlay {
             self.pulse = 1.0;
         }
         self.pulse = ease_toward(self.pulse, 0.0, dt, 2.2);
-        // The cursor glides to where the agent will click; the first point just appears there.
+        // The cursor glides to where the agent will click; the first point just appears there. During a drag it
+        // follows the real pointer exactly.
         if let Some(c) = s.cursor {
             let goal = to_local(c, origin, ppp);
             self.cursor = Some(match self.cursor {
                 None => goal,
-                Some(cur) => pos2(ease_toward(cur.x, goal.x, dt, 9.0), ease_toward(cur.y, goal.y, dt, 9.0)),
+                Some(cur) => cursor_step(cur, goal, dt, s.action),
             });
         }
         if s.clicks > self.seen_clicks {
@@ -700,6 +712,19 @@ mod tests {
         assert_eq!(ease_out_cubic(0.0), 0.0);
         assert_eq!(ease_out_cubic(1.0), 1.0);
         assert!(ease_out_cubic(0.5) > 0.5);
+    }
+
+    #[test]
+    fn cursor_glides_normally_and_sticks_to_the_pointer_while_dragging() {
+        let (cur, goal) = (pos2(0.0, 0.0), pos2(100.0, 50.0));
+        // A click or move: one frame covers part of the way, never all of it.
+        for action in [CuAction::Move, CuAction::Click, CuAction::Type] {
+            let p = cursor_step(cur, goal, 1.0 / 60.0, action);
+            assert!(p.x > 0.0 && p.x < 100.0 && p.y > 0.0 && p.y < 50.0, "{action:?}");
+        }
+        // A drag: exactly on the point, whatever the frame time.
+        assert_eq!(cursor_step(cur, goal, 1.0 / 60.0, CuAction::Drag), goal);
+        assert_eq!(cursor_step(cur, goal, 0.0, CuAction::Drag), goal);
     }
 
     #[test]

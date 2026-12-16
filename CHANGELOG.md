@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Computer use: dragging now glides from the start point to the end point in small steps, and the on-screen cursor follows it.
+- Computer use: typing is faster, and Esc now stops it partway through a long text.
+
 ## 0.1.0 (2026-12-11)
 
 First release.
